@@ -30,6 +30,100 @@ int32 GPBOnlinePresenceTransitions = 0;
 int32 GPBOnlineTravelRequests = 0;
 int32 GPBOnlineTravelExecuted = 0;
 
+namespace
+{
+	FSocket* PBOnlineConnectTcp(ISocketSubsystem* Sockets, const FString& Host, uint16 Port, const TCHAR* Description)
+	{
+		if (!Sockets || Host.IsEmpty() || Port == 0) return nullptr;
+
+		const FAddressInfoResult AddressInfo = Sockets->GetAddressInfo(*Host, nullptr,
+			EAddressInfoFlags::Default, NAME_None, ESocketType::SOCKTYPE_STREAM);
+		for (const auto& Result : AddressInfo.Results)
+		{
+			TSharedRef<FInternetAddr> Address = Result.Address;
+			Address->SetPort(Port);
+
+			FSocket* Socket = Sockets->CreateSocket(NAME_Stream, Description, Address->GetProtocolType());
+			if (!Socket) continue;
+			Socket->SetNonBlocking(false);
+			if (Socket->Connect(*Address)) return Socket;
+			Sockets->DestroySocket(Socket);
+		}
+		return nullptr;
+	}
+
+	bool PBOnlineParsePort(const FString& Text, uint16& OutPort)
+	{
+		if (Text.IsEmpty()) return false;
+		uint32 Value = 0;
+		for (TCHAR Ch : Text)
+		{
+			if (Ch < TEXT('0') || Ch > TEXT('9')) return false;
+			const uint32 Digit = (uint32)(Ch - TEXT('0'));
+			if (Value > (MAX_uint16 - Digit) / 10) return false;
+			Value = Value * 10 + Digit;
+		}
+		if (Value == 0) return false;
+		OutPort = (uint16)Value;
+		return true;
+	}
+}
+
+namespace PBOnlineEndpoint
+{
+	bool ParseHostPort(const FString& Authority, uint16 DefaultPort, FString& OutHost, uint16& OutPort)
+	{
+		OutHost.Reset();
+		OutPort = DefaultPort;
+		const FString Value = Authority.TrimStartAndEnd();
+		if (Value.IsEmpty() || DefaultPort == 0 || Value.Contains(TEXT("/")) || Value.Contains(TEXT(" ")))
+		{
+			return false;
+		}
+
+		if (Value.StartsWith(TEXT("[")))
+		{
+			int32 BracketEnd = INDEX_NONE;
+			if (!Value.FindChar(']', BracketEnd) || BracketEnd <= 1) return false;
+			OutHost = Value.Mid(1, BracketEnd - 1);
+			const FString Suffix = Value.Mid(BracketEnd + 1);
+			if (Suffix.IsEmpty()) return true;
+			if (!Suffix.StartsWith(TEXT(":")) || !PBOnlineParsePort(Suffix.Mid(1), OutPort))
+			{
+				OutHost.Reset();
+				OutPort = DefaultPort;
+				return false;
+			}
+			return true;
+		}
+
+		int32 FirstColon = INDEX_NONE;
+		int32 LastColon = INDEX_NONE;
+		const bool bHasColon = Value.FindChar(':', FirstColon);
+		const bool bHasLastColon = Value.FindLastChar(':', LastColon);
+		if (!bHasColon)
+		{
+			OutHost = Value;
+			return true;
+		}
+		if (!bHasLastColon || FirstColon != LastColon)
+		{
+			// Unbracketed IPv6 is accepted as a host using the default port only.
+			OutHost = Value;
+			return true;
+		}
+
+		OutHost = Value.Left(LastColon);
+		if (OutHost.IsEmpty() || !PBOnlineParsePort(Value.Mid(LastColon + 1), OutPort))
+		{
+			OutHost.Reset();
+			OutPort = DefaultPort;
+			return false;
+		}
+		return true;
+	}
+}
+
 // r43: presence state machine (names + allowed edges) --------------------------------------------
 const TCHAR* PBOnlinePresenceName(EPBOnlinePresence P)
 {
@@ -272,27 +366,18 @@ namespace PBOnlineHttp
 		ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
 		if (!Sockets) return false;
 
-		TSharedRef<FInternetAddr> Addr = Sockets->CreateInternetAddr();
-		bool bValidIP = false;
-		Addr->SetIp(*Host, bValidIP);
-		if (!bValidIP) { Addr->SetIp(TEXT("127.0.0.1"), bValidIP); bValidIP = true; }
-		if (!bValidIP) { UE_LOG(LogPBOnline, Warning, TEXT("PBOnline HTTP: cannot resolve %s"), *Host); return false; }
-		Addr->SetPort(Port);
-
-		FSocket* Socket = Sockets->CreateSocket(NAME_Stream, TEXT("PBOnlineHttp"), Addr->GetProtocolType());
-		if (!Socket) return false;
+		// Resolve hostnames and try each returned address; never silently route a remote host to loopback.
+		FSocket* Socket = PBOnlineConnectTcp(Sockets, Host, Port, TEXT("PBOnlineHttp"));
+		if (!Socket)
+		{
+			UE_LOG(LogPBOnline, Warning, TEXT("PBOnline HTTP: cannot connect to %s:%u"), *Host, Port);
+			return false;
+		}
 		auto CleanupSocket = [Sockets, &Socket]()
 		{
 			if (Socket) { Sockets->DestroySocket(Socket); Socket = nullptr; }
 		};
-		Socket->SetNonBlocking(false);
-		const bool bConnected = Socket->Connect(*Addr);
-		UE_LOG(LogPBOnline, Display, TEXT("PBOnline HTTP: %s %s connect=%d"), Verb, PathAndQuery, bConnected ? 1 : 0);
-		if (!bConnected)
-		{
-			CleanupSocket();
-			return false;
-		}
+		UE_LOG(LogPBOnline, Display, TEXT("PBOnline HTTP: %s %s connected host=%s port=%u"), Verb, PathAndQuery, *Host, Port);
 
 		FTCHARToUTF8 BodyUtf8(*Body);
 		FString Request = FString::Printf(
@@ -664,11 +749,17 @@ FPBOnlineGateWorker::FPBOnlineGateWorker(const FString& InLogicServerURL, const 
 	, bStopRequested(false)
 {
 	bAutoMatchDemo = FParse::Param(FCommandLine::Get(), TEXT("PBAutoMatch"));
-	// strip scheme; keep host[:port]
+	// The socket HTTP client is plaintext; reject unsupported URL schemes instead of treating them as HTTP.
 	FString Rest = InLogicServerURL;
-	int32 SchemeEnd = INDEX_NONE;
-	if (Rest.FindChar(':', SchemeEnd) && Rest.Mid(SchemeEnd + 1, 2) == TEXT("//"))
+	const int32 SchemeEnd = Rest.Find(TEXT("://"), ESearchCase::IgnoreCase);
+	if (SchemeEnd != INDEX_NONE)
 	{
+		if (!Rest.Left(SchemeEnd).Equals(TEXT("http"), ESearchCase::IgnoreCase))
+		{
+			BasePort = 0;
+			UE_LOG(LogPBOnline, Error, TEXT("PBOnline: unsupported LogicServerURL scheme in %s"), *InLogicServerURL);
+			return;
+		}
 		Rest = Rest.Mid(SchemeEnd + 3);
 	}
 	int32 PathSlash = INDEX_NONE;
@@ -677,17 +768,10 @@ FPBOnlineGateWorker::FPBOnlineGateWorker(const FString& InLogicServerURL, const 
 	{
 		Rest = Rest.Left(PathSlash);
 	}
-	int32 PortColon = INDEX_NONE;
-	Rest.FindChar(':', PortColon);
-	if (PortColon != INDEX_NONE)
+	if (!PBOnlineEndpoint::ParseHostPort(Rest, 8000, BaseHost, BasePort))
 	{
-		BasePort = (uint16)FCString::Atoi(*Rest.Mid(PortColon + 1));
-		BaseHost = Rest.Left(PortColon);
-	}
-	else
-	{
-		BaseHost = Rest;
-		BasePort = 8000;
+		BasePort = 0;
+		UE_LOG(LogPBOnline, Error, TEXT("PBOnline: invalid LogicServerURL authority in %s"), *InLogicServerURL);
 	}
 }
 
@@ -1019,40 +1103,23 @@ bool FPBOnlineGateWorker::GateRun()
 	ISocketSubsystem* Sockets = ISocketSubsystem::Get(PLATFORM_SOCKETSUBSYSTEM);
 	if (!Sockets) return false;
 
-	// "host:port" from /connectServer
-	FString GateHost = Endpoint;
-	uint16 GatePort = 6969;
-	int32 Colon = INDEX_NONE;
-	Endpoint.FindChar(':', Colon);
-	if (Colon != INDEX_NONE)
+	FString GateHost;
+	uint16 GatePort = 0;
+	if (!PBOnlineEndpoint::ParseHostPort(Endpoint, 6969, GateHost, GatePort))
 	{
-		GateHost = Endpoint.Left(Colon);
-		GatePort = (uint16)FCString::Atoi(*Endpoint.Mid(Colon + 1));
+		UE_LOG(LogPBOnline, Error, TEXT("PBOnline: invalid gate endpoint %s"), *Endpoint);
+		return false;
 	}
-
-	TSharedRef<FInternetAddr> Addr = Sockets->CreateInternetAddr();
-	bool bValidIP = false;
-	Addr->SetIp(*GateHost, bValidIP);
-	if (!bValidIP)
+	FSocket* Socket = PBOnlineConnectTcp(Sockets, GateHost, GatePort, TEXT("PBOnlineGate"));
+	if (!Socket)
 	{
-		Addr->SetIp(TEXT("127.0.0.1"), bValidIP);
-		bValidIP = true;   // non-IP hostnames are not resolved by this minimal port: local server on this box
+		UE_LOG(LogPBOnline, Error, TEXT("PBOnline: gate connect %s:%u failed"), *GateHost, GatePort);
+		return false;
 	}
-	Addr->SetPort(GatePort);
-
-	FSocket* Socket = Sockets->CreateSocket(NAME_Stream, TEXT("PBOnlineGate"), Addr->GetProtocolType());
-	if (!Socket) return false;
 	auto CleanupSocket = [Sockets, &Socket]()
 	{
 		if (Socket) { Sockets->DestroySocket(Socket); Socket = nullptr; }
 	};
-	Socket->SetNonBlocking(false);
-	if (!Socket->Connect(*Addr))
-	{
-		UE_LOG(LogPBOnline, Error, TEXT("PBOnline: gate connect %s:%u failed"), *GateHost, GatePort);
-		CleanupSocket();
-		return false;
-	}
 	Report.bGateConnectOK = true;
 	UE_LOG(LogPBOnline, Display, TEXT("PBOnline: gate connected %s:%u"), *GateHost, GatePort);
 

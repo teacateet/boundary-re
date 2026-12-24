@@ -21,7 +21,7 @@ param(
   [string]$Project = '',
   [string]$EngineRoot = '',
   [int]$Capacity = 8,
-  [int]$HttpPort = 8000,
+  [ValidateRange(1, 65535)][int]$HttpPort = 8000,
   [int]$KeepAliveSec = 8,
   [int]$TimeoutSec = 600,
   [switch]$KeepServer
@@ -66,10 +66,20 @@ $ms = $null
 $ka = $null
 $ep = $null
 $exitCode = 1
+$previousPort = $env:PORT
+$previousPublicHttpPort = $env:BOUNDARY_PUBLIC_HTTP_PORT
+$previousRpcPort = $env:RPC_PORT
+$previousMatchmakingPort = $env:MATCHMAKING_PORT
+$previousBindHost = $env:BOUNDARY_BIND_HOST
+$previousPublicHost = $env:BOUNDARY_PUBLIC_HOST
 try {
   # --- 1) start metaserver (localhost only) ---------------------------------
   $env:BOUNDARY_BIND_HOST   = '127.0.0.1'
   $env:BOUNDARY_PUBLIC_HOST = '127.0.0.1'
+  $env:PORT = [string]$HttpPort
+  $env:BOUNDARY_PUBLIC_HTTP_PORT = [string]$HttpPort
+  $env:RPC_PORT = '6969'
+  $env:MATCHMAKING_PORT = '9000'
   Write-Host ('[run] starting metaserver (127.0.0.1:' + $HttpPort + ' / 6969 / 9000) ...')
   $ms = Start-Process -FilePath 'node' -ArgumentList @('metaserver/index.js') -WorkingDirectory $RepoRoot `
         -RedirectStandardOutput $msLog -RedirectStandardError $msErr -PassThru -WindowStyle Hidden
@@ -91,7 +101,7 @@ try {
   $dsId = [string]$seed.id
   Write-Host ('[ok] DS pool seeded: id=' + $dsId + ' capacity=' + $Capacity + ' (heartbeat every ' + $KeepAliveSec + 's)')
   $ka = Start-Process -FilePath 'powershell.exe' `
-          -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $PSScriptRoot 'ds_keepalive.ps1'), '-Id', $dsId, '-IntervalSec', $KeepAliveSec) `
+          -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', (Join-Path $PSScriptRoot 'ds_keepalive.ps1'), '-Meta', ('http://127.0.0.1:' + $HttpPort), '-Id', $dsId, '-IntervalSec', $KeepAliveSec) `
           -PassThru -WindowStyle Hidden
 
   # --- 3) run the ONLINE smoke ---------------------------------------------
@@ -164,6 +174,12 @@ catch {
   $exitCode = 1
 }
 finally {
+  $env:PORT = $previousPort
+  $env:BOUNDARY_PUBLIC_HTTP_PORT = $previousPublicHttpPort
+  $env:RPC_PORT = $previousRpcPort
+  $env:MATCHMAKING_PORT = $previousMatchmakingPort
+  $env:BOUNDARY_BIND_HOST = $previousBindHost
+  $env:BOUNDARY_PUBLIC_HOST = $previousPublicHost
   if ($ka -and -not $ka.HasExited) { try { Stop-Process -Id $ka.Id -Force -ErrorAction SilentlyContinue } catch { } }
   if ($KeepServer) {
     if ($ms -and -not $ms.HasExited) { Write-Host ('[keep] metaserver left running, PID ' + $ms.Id + ' (http://127.0.0.1:' + $HttpPort + ')') }

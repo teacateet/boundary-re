@@ -50,6 +50,12 @@ namespace PBOnlineHttp
 		const FString& Body, double TimeoutSeconds, FString& OutBody);
 }
 
+// Parses an authority such as host:port or [IPv6]:port. Unbracketed IPv6 uses the default port.
+namespace PBOnlineEndpoint
+{
+	bool ParseHostPort(const FString& Authority, uint16 DefaultPort, FString& OutHost, uint16& OutPort);
+}
+
 // ---- r43: presence state machine (vanilla 12-16 session sequence, server log `[PARTY] Presence`) ----
 // observed: InMatching=>InHall (first SetPresence) -> InHall=>InMatching -> (start/query ticket) ->
 // InMatching=>InShowRoom -> InShowRoom=>InShootingRange -> InShootingRange=>InShowRoom ->
